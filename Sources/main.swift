@@ -1,16 +1,6 @@
 import AppKit
 import WebKit
 
-let portalHost = "192.168.2.135"
-let portalRoot = URL(string: "http://192.168.2.135/")!
-let captiveCheck = URL(string: "http://captive.apple.com/hotspot-detect.html")!
-
-func portalURL(_ url: URL) -> Bool {
-    guard let scheme = url.scheme, ["http", "https"].contains(scheme),
-          url.host == portalHost else { return false }
-    return [80, 443, 8080].contains(url.port ?? (scheme == "https" ? 443 : 80))
-}
-
 func matchesCampusNetwork() -> Bool {
     let route = systemOutput("/sbin/route", ["-n", "get", portalHost])
     guard let row = route.split(separator: "\n").first(where: {
@@ -27,7 +17,10 @@ final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     private var web: WKWebView!
     private let status = NSTextField(wrappingLabelWithString: "正在打开川大校园网认证页…")
     private var maySubmit = true
-    private var triedCheck = false
+    private var retriedDiscovery = false
+    private var lastEntry = portalRoot
+    private var currentNavigation: WKNavigation?
+    private var canQuit = false
     private var finished = false
     private let proxyQueue = DispatchQueue(label: "SCUNET.ClashProxy")
     private let proxy = ProxySession(control: MacClash(), defaults: .standard)
@@ -53,32 +46,14 @@ final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         editItem.submenu = edit
         NSApp.mainMenu = main
         NSApp.activate(ignoringOtherApps: true)
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
-        let interaction = """
-        for (const name of ['pointerdown','keydown','input']) {
-          document.addEventListener(name, event => {
-            if (event.isTrusted) window.__scuUserInteracted = true;
-          }, {capture:true});
-        }
-        """
-        config.userContentController.addUserScript(WKUserScript(source: interaction, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        web = WKWebView(frame: .zero, configuration: config)
-        web.navigationDelegate = self
         let container = NSView()
-        for view in [status as NSView, web as NSView] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            container.addSubview(view)
-        }
+        status.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(status)
         status.font = .systemFont(ofSize: 13)
         NSLayoutConstraint.activate([
             status.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
             status.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
-            status.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
-            web.topAnchor.constraint(equalTo: status.bottomAnchor, constant: 10),
-            web.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            web.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            web.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+            status.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16)
         ])
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 620),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -87,6 +62,18 @@ final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         window.contentView = container
         window.center()
         window.makeKeyAndOrderFront(nil)
+        startLogin()
+    }
+
+    private func startLogin() {
+        web?.navigationDelegate = nil
+        web?.stopLoading()
+        web?.removeFromSuperview()
+        web = nil
+        currentNavigation = nil
+        finished = false
+        retriedDiscovery = false
+        lastEntry = portalRoot
         status.stringValue = "正在检查校园网和 ClashX Pro 系统代理…"
         proxyQueue.async {
             do {
@@ -94,6 +81,14 @@ final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                 guard matchesCampusNetwork() else {
                     DispatchQueue.main.async { self.showNetworkHint() }
                     return
+                }
+                let entry = PortalEntry.discover()
+                if entry == .online {
+                    DispatchQueue.main.async { self.pageSucceeded() }
+                    return
+                }
+                if case let .login(url) = entry {
+                    DispatchQueue.main.async { self.lastEntry = url }
                 }
                 try self.proxy.pause()
                 DispatchQueue.main.async { self.openPortal() }
@@ -106,8 +101,29 @@ final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
 
     private func openPortal() {
         guard !terminating else { return }
+        guard let container = window.contentView else { return }
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        let interaction = """
+        for (const name of ['pointerdown','keydown','input']) {
+          document.addEventListener(name, event => {
+            if (event.isTrusted) window.__scuUserInteracted = true;
+          }, {capture:true});
+        }
+        """
+        config.userContentController.addUserScript(WKUserScript(source: interaction, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        web = WKWebView(frame: .zero, configuration: config)
+        web.navigationDelegate = self
+        web.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(web)
+        NSLayoutConstraint.activate([
+            web.topAnchor.constraint(equalTo: status.bottomAnchor, constant: 10),
+            web.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            web.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            web.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        ])
         status.stringValue = "正在打开川大校园网认证页…"
-        load(portalRoot)
+        load(lastEntry)
     }
 
     private func showNetworkHint() {
@@ -138,11 +154,11 @@ final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     }
 
     func load(_ url: URL) {
-        web.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10))
+        currentNavigation = web.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10))
     }
 
     func pageSucceeded() {
-        guard !finished else { return }
+        guard !finished, !terminating else { return }
         finished = true
         maySubmit = false
         status.stringValue = "校园网已登录。"
@@ -152,7 +168,7 @@ final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else { decisionHandler(.cancel); return }
-        if portalURL(url) || url == captiveCheck || url.absoluteString == "about:blank" {
+        if portalURL(url) || url.absoluteString == "about:blank" {
             decisionHandler(.allow)
         } else {
             decisionHandler(.cancel)
@@ -162,30 +178,27 @@ final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         }
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if webView === web { currentNavigation = navigation }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard let url = webView.url, !finished else { return }
-        if url == captiveCheck {
-            webView.evaluateJavaScript("document.title.toLowerCase() === 'success'") { result, _ in
-                if result as? Bool == true { self.pageSucceeded() } else { self.navigationFailed() }
-            }
-            return
-        }
-        guard portalURL(url) else { return }
+        guard webView === web, let url = webView.url, !finished, !terminating, portalURL(url) else { return }
         // Allow the school's page to restore its own remembered credentials.
         DispatchQueue.main.asyncAfter(deadline: .now()+0.7) { [weak self] in
-            guard let self = self, !self.finished, self.web.url == url else { return }
+            guard let self = self, !self.finished, !self.terminating, webView === self.web, self.web.url == url else { return }
             let script = self.maySubmit ? self.actionScript : """
             location.pathname.endsWith('/success.jsp') && /您已成功连接校园网|登录成功/.test(document.title+' '+document.body.innerText) ? 'online' : 'manual'
             """
             self.web.evaluateJavaScript(script) { result, _ in
+                guard !self.finished, !self.terminating, webView === self.web else { return }
                 switch result as? String {
                 case "online": self.pageSucceeded()
                 case "submitted":
                     self.maySubmit = false
                     self.status.stringValue = "已提交学校登录表单，请查看页面结果。"
-                case "other" where !self.triedCheck:
-                    self.triedCheck = true
-                    self.load(captiveCheck)
+                case "other" where !self.retriedDiscovery:
+                    self.recoverNavigation("认证入口没有显示登录表单。", keepPage: true)
                 default:
                     self.maySubmit = false
                     self.status.stringValue = self.manualHint
@@ -195,62 +208,98 @@ final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        if (error as NSError).code == NSURLErrorCancelled { return }
-        if !triedCheck {
-            triedCheck = true
-            load(captiveCheck)
-        } else {
-            navigationFailed()
-        }
+        if navigation === currentNavigation { handleLoadError(webView, error) }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        if (error as NSError).code != NSURLErrorCancelled { navigationFailed() }
+        if navigation === currentNavigation { handleLoadError(webView, error) }
     }
 
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { navigationFailed() }
+    private func handleLoadError(_ view: WKWebView, _ error: Error) {
+        let failure = error as NSError
+        guard view === web, !(failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled) else { return }
+        recoverNavigation("页面加载出错（\(failure.domain) \(failure.code)）。")
+    }
 
-    private func navigationFailed() {
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if webView === web { recoverNavigation("网页进程已退出。") }
+    }
+
+    private func recoverNavigation(_ reason: String, keepPage: Bool = false) {
+        guard !finished, !terminating else { return }
+        guard !retriedDiscovery else { navigationFailed(reason); return }
+        retriedDiscovery = true
+        let currentView = web
+        let failedNavigation = currentNavigation
+        status.stringValue = "正在重新获取学校登录地址…"
+        proxyQueue.async {
+            let entry = PortalEntry.discover()
+            DispatchQueue.main.async {
+                guard !self.terminating, !self.finished, self.web === currentView,
+                      self.currentNavigation === failedNavigation else { return }
+                switch entry {
+                case .online: self.pageSucceeded()
+                case .login(let url):
+                    self.lastEntry = url
+                    self.load(url)
+                case .unknown where keepPage:
+                    self.status.stringValue = self.manualHint
+                case .unknown:
+                    self.navigationFailed(reason)
+                }
+            }
+        }
+    }
+
+    private func navigationFailed(_ reason: String) {
         guard !finished, !terminating else { return }
         finished = true
-        maySubmit = false
-        status.stringValue = "无法打开校园认证页。请确认已连接 SCUNET，再点一次 Dock 图标。"
+        status.stringValue = reason
         proxyQueue.async {
-            do { try self.proxy.restore() } catch {
-                let message = error.localizedDescription
-                DispatchQueue.main.async { self.status.stringValue += " " + message }
-            }
+            var detail = reason
+            do { try self.proxy.restore() } catch { detail += " " + error.localizedDescription }
+            let message = detail
             DispatchQueue.main.async {
                 guard !self.terminating else { return }
                 let alert = NSAlert()
-                alert.messageText = "校园认证页加载失败"
-                alert.informativeText = self.status.stringValue
+                alert.messageText = "未能打开校园认证页"
+                alert.informativeText = message
+                alert.addButton(withTitle: "重试")
+                alert.addButton(withTitle: "在浏览器中打开")
                 alert.addButton(withTitle: "关闭")
-                alert.runModal()
-                NSApp.terminate(nil)
+                alert.beginSheetModal(for: self.window) { choice in
+                    if choice == .alertFirstButtonReturn { self.startLogin(); return }
+                    if choice == .alertSecondButtonReturn { NSWorkspace.shared.open(self.lastEntry) }
+                    NSApp.terminate(nil)
+                }
             }
         }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if terminating { return .terminateLater }
+        if canQuit { return .terminateNow }
+        if terminating { return .terminateCancel }
         terminating = true
         web?.stopLoading()
         status.stringValue = "正在恢复认证前的代理状态…"
+        // Let AppKit unwind this quit request before delivering the completion
+        // on the main queue. A nested termination run loop can starve that queue.
         proxyQueue.async {
-            do { try self.proxy.restore() } catch {
-                let message = error.localizedDescription
-                DispatchQueue.main.async {
+            let problem: String?
+            do { try self.proxy.restore(); problem = nil } catch { problem = error.localizedDescription }
+            DispatchQueue.main.async {
+                self.canQuit = true
+                if let problem {
                     let alert = NSAlert()
                     alert.messageText = "系统代理尚未恢复"
-                    alert.informativeText = message + " 可以在 ClashX Pro 菜单中恢复，也可以再次打开登录按钮重试。"
+                    alert.informativeText = problem + " 可以在 ClashX Pro 菜单中恢复，也可以再次打开登录按钮重试。"
                     alert.addButton(withTitle: "知道了")
                     alert.runModal()
                 }
+                sender.terminate(nil)
             }
-            DispatchQueue.main.async { sender.reply(toApplicationShouldTerminate: true) }
         }
-        return .terminateLater
+        return .terminateCancel
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }

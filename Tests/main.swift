@@ -7,6 +7,21 @@ if CommandLine.arguments.contains("--inspect") {
     exit(0)
 }
 
+let login = "http://192.168.2.135/eportal/index.jsp?session=test%2Babc&source=wifi"
+let expected = PortalEntry.login(URL(string: login)!)
+func html(_ body: String) -> PortalEntry { PortalEntry.parse("HTTP/1.1 200 OK\r\n\r\n" + body) }
+precondition(PortalEntry.parse("HTTP/1.1 302 Found\r\nLocation: " + login + "\r\n\r\n") == expected)
+precondition(html("<script>top.self.location.href='" + login + "';</script>") == expected)
+precondition(html("<meta http-equiv='refresh' content='0;url=" + login.replacingOccurrences(of: "&", with: "&amp;") + "'>") == expected)
+precondition(html("<html><TITLE>Success</TITLE><BODY>Success</BODY></html>") == .online)
+precondition(html("<title>Success</title><body>Please log in</body>") == .unknown)
+for target in ["http://other.invalid/eportal/index.jsp", "http://192.168.2.135/eportal/logout.jsp",
+               "http://192.168.2.135:9999/eportal/index.jsp", "http://192.168.2.135@other.invalid/eportal/index.jsp"] {
+    precondition(html("<script>location='" + target + "'</script>") == .unknown)
+}
+precondition(PortalEntry.parse("") == .unknown)
+print("Portal discovery checks passed.")
+
 final class FakeClash: ClashControl {
     var instance: String? = "first launch"
     var current: ProxyState = .clash
