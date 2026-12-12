@@ -1,17 +1,6 @@
 import AppKit
 import WebKit
 
-func matchesCampusNetwork() -> Bool {
-    let route = systemOutput("/sbin/route", ["-n", "get", portalHost])
-    guard let row = route.split(separator: "\n").first(where: {
-        $0.trimmingCharacters(in: .whitespaces).hasPrefix("interface:")
-    }), let interface = row.split(separator: ":").last else { return false }
-    let device = interface.trimmingCharacters(in: .whitespacesAndNewlines)
-    let dns = systemOutput("/usr/sbin/ipconfig", ["getoption", device, "domain_name_server"])
-    let addresses = dns.split(whereSeparator: { !$0.isNumber && $0 != "." }).map(String.init)
-    return !Set(addresses).isDisjoint(with: ["202.115.39.6", "202.115.39.9"])
-}
-
 final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     private var window: NSWindow!
     private var web: WKWebView!
@@ -87,11 +76,11 @@ final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         finished = false
         retriedDiscovery = false
         lastEntry = portalRoot
-        status.stringValue = "正在检查校园网和 ClashX Pro 系统代理…"
+        status.stringValue = "正在识别校园网，等待网络配置就绪…"
         proxyQueue.async {
             do {
                 try self.proxy.restore()
-                guard matchesCampusNetwork() else {
+                guard CampusNetwork.waitForLease() else {
                     DispatchQueue.main.async { self.showNetworkHint() }
                     return
                 }
@@ -142,12 +131,17 @@ final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     private func showNetworkHint() {
         guard !terminating else { return }
         let alert = NSAlert()
-        alert.messageText = "请先连接 SCUNET"
-        alert.informativeText = "当前连接没有使用已知的川大校园网 DHCP 配置。如果已经连上 SCUNET，可以在浏览器中手动打开认证页。"
-        alert.addButton(withTitle: "关闭")
+        alert.messageText = "暂时无法确认当前网络是 SCUNET"
+        alert.informativeText = "如果 Wi-Fi 已显示连接 SCUNET，请点「重新检测」。也可以在浏览器中手动打开学校认证页。"
+        alert.addButton(withTitle: "重新检测")
         alert.addButton(withTitle: "在浏览器中打开")
-        if alert.runModal() == .alertSecondButtonReturn { NSWorkspace.shared.open(portalRoot) }
-        NSApp.terminate(nil)
+        alert.addButton(withTitle: "关闭")
+        alert.beginSheetModal(for: window) { choice in
+            guard !self.terminating else { return }
+            if choice == .alertFirstButtonReturn { self.startLogin(); return }
+            if choice == .alertSecondButtonReturn { NSWorkspace.shared.open(portalRoot) }
+            NSApp.terminate(nil)
+        }
     }
 
     private func showProxyIssue(_ message: String) {
@@ -155,7 +149,7 @@ final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         let alert = NSAlert()
         alert.messageText = "请确认系统代理状态"
         alert.informativeText = message
-        if matchesCampusNetwork() {
+        if CampusNetwork.matchesCurrentRoute() {
             alert.addButton(withTitle: "继续打开认证页")
             alert.addButton(withTitle: "退出")
             if alert.runModal() == .alertFirstButtonReturn { openPortal(); return }

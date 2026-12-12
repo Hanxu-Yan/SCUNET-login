@@ -2,10 +2,34 @@ import Foundation
 
 // Optional, read-only integration check on a Mac running ClashX Pro.
 if CommandLine.arguments.contains("--inspect") {
+    print("Campus DHCP on portal route: \(CampusNetwork.matchesCurrentRoute())")
     let control = MacClash()
     print("ClashX Pro running: \(control.instance != nil), system proxy: \(try control.state())")
     exit(0)
 }
+
+func matchesLease(route: String = "  interface: en0\n", packet: String, option: String = "") -> Bool {
+    CampusNetwork.matchesCurrentRoute { _, args in
+        if args.first == "-n" { return route }
+        precondition(args[1] == "en0")
+        return args.first == "getpacket" ? packet : option
+    }
+}
+precondition(matchesLease(packet: "domain_name_server (ip_mult): {1.1.1.1, 202.115.39.9}"))
+precondition(matchesLease(packet: "", option: "202.115.39.6"))
+precondition(!matchesLease(route: "", packet: "", option: "202.115.39.6"))
+precondition(!matchesLease(packet: "router (ip): 202.115.39.6\ndomain_name_server (ip_mult): {1.1.1.1}"))
+precondition(!matchesLease(packet: "domain_name_server (ip_mult): {202.115.39.60}"))
+func waitForTestLease(_ snapshots: [Bool]) -> (matched: Bool, waits: Int) {
+    var states = snapshots[...]
+    var waits = 0
+    let matched = CampusNetwork.waitForLease(check: { states.popFirst() ?? false }, sleep: { _ in waits += 1 })
+    return (matched, waits)
+}
+precondition(waitForTestLease([true]) == (true, 0))
+precondition(waitForTestLease([false, false, true]) == (true, 2))
+precondition(waitForTestLease([]) == (false, 4))
+print("Campus network and DHCP renewal checks passed.")
 
 let login = "http://192.168.2.135/eportal/index.jsp?session=test%2Babc&source=wifi"
 let expected = PortalEntry.login(URL(string: login)!)
