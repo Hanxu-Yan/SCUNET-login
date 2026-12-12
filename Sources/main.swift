@@ -25,7 +25,11 @@ final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     private let proxyQueue = DispatchQueue(label: "SCUNET.ClashProxy")
     private let proxy = ProxySession(control: MacClash(), defaults: .standard)
     private var terminating = false
-    private let manualHint = "首次使用时，请在学校页面勾选「记住密码」再登录。如有验证码或服务选择，请按页面提示完成。"
+    private let manualHint = "请检查学校页面的提示，按需补填验证码或选择服务。"
+    private let keychain = LoginKeychain()
+    private let keychainQueue = DispatchQueue(label: "SCUNET.loginKeychain")
+    private let saveLogin = NSButton(title: "保存到这台 Mac…", target: nil, action: nil)
+    private var loginFormURL: URL?
     private let actionScript = Bundle.main.url(forResource: "portal", withExtension: "js")
         .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? "'manual'"
 
@@ -49,11 +53,18 @@ final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         let container = NSView()
         status.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(status)
+        saveLogin.target = self
+        saveLogin.action = #selector(editLogin)
+        saveLogin.isHidden = true
+        saveLogin.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(saveLogin)
         status.font = .systemFont(ofSize: 13)
         NSLayoutConstraint.activate([
             status.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
             status.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
-            status.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16)
+            status.trailingAnchor.constraint(lessThanOrEqualTo: saveLogin.leadingAnchor, constant: -8),
+            saveLogin.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
+            saveLogin.centerYAnchor.constraint(equalTo: status.centerYAnchor)
         ])
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 620),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -71,6 +82,8 @@ final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         web?.removeFromSuperview()
         web = nil
         currentNavigation = nil
+        loginFormURL = nil
+        saveLogin.isHidden = true
         finished = false
         retriedDiscovery = false
         lastEntry = portalRoot
@@ -111,7 +124,7 @@ final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
           }, {capture:true});
         }
         """
-        config.userContentController.addUserScript(WKUserScript(source: interaction, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        config.userContentController.addUserScript(WKUserScript(source: interaction, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
         web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = self
         web.translatesAutoresizingMaskIntoConstraints = false
@@ -179,29 +192,120 @@ final class CampusApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        if webView === web { currentNavigation = navigation }
+        if webView === web {
+            currentNavigation = navigation
+            loginFormURL = nil
+            saveLogin.isHidden = true
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === web, let url = webView.url, !finished, !terminating, portalURL(url) else { return }
-        // Allow the school's page to restore its own remembered credentials.
-        DispatchQueue.main.asyncAfter(deadline: .now()+0.7) { [weak self] in
-            guard let self = self, !self.finished, !self.terminating, webView === self.web, self.web.url == url else { return }
-            let script = self.maySubmit ? self.actionScript : """
-            location.pathname.endsWith('/success.jsp') && /您已成功连接校园网|登录成功/.test(document.title+' '+document.body.innerText) ? 'online' : 'manual'
-            """
-            self.web.evaluateJavaScript(script) { result, _ in
-                guard !self.finished, !self.terminating, webView === self.web else { return }
-                switch result as? String {
-                case "online": self.pageSucceeded()
-                case "submitted":
-                    self.maySubmit = false
-                    self.status.stringValue = "已提交学校登录表单，请查看页面结果。"
-                case "other" where !self.retriedDiscovery:
-                    self.recoverNavigation("认证入口没有显示登录表单。", keepPage: true)
-                default:
-                    self.maySubmit = false
-                    self.status.stringValue = self.manualHint
+        inspectForm(in: webView, url: url, navigation: navigation)
+    }
+
+    private func isCurrent(_ view: WKWebView, _ url: URL, _ navigation: WKNavigation?) -> Bool {
+        !finished && !terminating && web === view && view.url == url && currentNavigation === navigation
+    }
+
+    private func inspectForm(in view: WKWebView, url: URL, navigation: WKNavigation?,
+                             attemptsLeft: Int = 8, login: LoginCredentials? = nil,
+                             replace: Bool = false, checkedKeychain: Bool = false) {
+        guard isCurrent(view, url, navigation) else { return }
+        let isLoginPage = portalURL(url) && url.path.lowercased() == "/eportal/index.jsp"
+        let credentials = isLoginPage ? login : nil
+        let args: [String: Any] = ["savedAccount": credentials?.account ?? "",
+                                   "savedPassword": credentials?.password ?? "",
+                                   "replaceExisting": replace, "canSubmit": maySubmit || replace]
+        view.callAsyncJavaScript("return " + actionScript, arguments: args, in: nil, in: .defaultClient) { result in
+            guard self.isCurrent(view, url, navigation) else { return }
+            let state = (try? result.get()) as? String ?? "manual"
+            if isLoginPage && ["empty", "manual", "differentAccount", "submitted"].contains(state) {
+                self.loginFormURL = url
+                self.saveLogin.isHidden = false
+            }
+            switch state {
+            case "online": self.pageSucceeded()
+            case "submitted":
+                self.maySubmit = false
+                self.status.stringValue = "已提交学校登录表单，请查看页面结果。"
+            case "loading" where attemptsLeft > 0, "empty" where attemptsLeft > 0:
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    self.inspectForm(in: view, url: url, navigation: navigation, attemptsLeft: attemptsLeft - 1,
+                                     login: login, replace: replace, checkedKeychain: checkedKeychain)
+                }
+            case "empty" where !checkedKeychain && isLoginPage:
+                self.keychainQueue.async {
+                    let lookup = Result { try self.keychain.read() }
+                    DispatchQueue.main.async {
+                        guard self.isCurrent(view, url, navigation) else { return }
+                        switch lookup {
+                        case .success(let stored):
+                            self.inspectForm(in: view, url: url, navigation: navigation, attemptsLeft: 0,
+                                             login: stored, checkedKeychain: true)
+                        case .failure(let error): self.status.stringValue = error.localizedDescription
+                        }
+                    }
+                }
+            case "empty":
+                self.status.stringValue = "点「保存到这台 Mac…」输入一次账号密码，下次点 Dock 即可登录。"
+            case "differentAccount":
+                self.status.stringValue = "页面上的账号与本机保存的账号不同。请确认账号后登录。"
+            case "other" where !self.retriedDiscovery:
+                self.recoverNavigation("认证入口没有显示登录表单。", keepPage: true)
+            default:
+                self.status.stringValue = self.manualHint
+            }
+        }
+    }
+
+    @objc private func editLogin() {
+        guard let url = loginFormURL, let view = web, let navigation = currentNavigation,
+              isCurrent(view, url, navigation), window.attachedSheet == nil else { return }
+        maySubmit = false
+        let alert = NSAlert()
+        alert.messageText = "保存校园网账号和密码"
+        alert.informativeText = "保存在这台 Mac 的登录钥匙串中。下次点 Dock 时用于填写川大认证页。"
+        let account = NSTextField()
+        account.placeholderString = "校园网账号"
+        account.setAccessibilityLabel("校园网账号")
+        let password = NSSecureTextField()
+        password.placeholderString = "校园网密码"
+        password.setAccessibilityLabel("校园网密码")
+        let fields = NSStackView(views: [account, password])
+        fields.orientation = .vertical
+        fields.alignment = .leading
+        fields.spacing = 8
+        fields.frame = NSRect(x: 0, y: 0, width: 300, height: 56)
+        for field in [account, password] { field.widthAnchor.constraint(equalToConstant: 300).isActive = true }
+        alert.accessoryView = fields
+        alert.window.initialFirstResponder = account
+        account.nextKeyView = password
+        alert.addButton(withTitle: "保存并填入")
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "忘记已存信息")
+        alert.beginSheetModal(for: window) { choice in
+            guard choice != .alertSecondButtonReturn else { return }
+            let forget = choice == .alertThirdButtonReturn
+            let login = LoginCredentials(account: account.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+                                         password: password.stringValue)
+            password.stringValue = ""
+            guard forget || (!login.account.isEmpty && !login.password.isEmpty) else {
+                self.status.stringValue = "请输入完整的校园网账号和密码后再保存。"
+                return
+            }
+            self.keychainQueue.async {
+                let saved = Result { if forget { try self.keychain.remove() } else { try self.keychain.save(login) } }
+                DispatchQueue.main.async {
+                    guard self.isCurrent(view, url, navigation) else { return }
+                    switch saved {
+                    case .failure(let error): self.status.stringValue = error.localizedDescription
+                    case .success where forget:
+                        self.status.stringValue = "已从本机钥匙串移除校园网账号和密码。"
+                    case .success:
+                        self.inspectForm(in: view, url: url, navigation: navigation, attemptsLeft: 0,
+                                         login: login, replace: true, checkedKeychain: true)
+                    }
                 }
             }
         }
